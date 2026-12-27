@@ -85,3 +85,36 @@ def test_designer_compatibility_defaults_and_mesh():
     source.Length = 45.0
     mesh = source.RequestData()
     assert mesh is source.mesh and mesh.n_points > 0
+
+
+def test_from_spec_maps_parameters_without_eager_mesh():
+    spec = replace(_SPEC, inner_diameter_mm=1., pitch_mm=1.)
+    source = VtkPedicleScrewSource.from_spec(spec, subdivision=20, guide_height=70.)
+    assert source.mesh is None and _transform(source) == _ZERO
+    assert (source.TopR, source.BottomR, source.Length) == (3., 0.5, 45.)
+    assert (source.Subdivision, source.GuideHeight, source.V) == (20, 70., .05)
+    assert (source.Ascending, source.Chamfering) == (.2, .2)
+    assert source.RequestData().n_points > 0
+
+
+def test_from_spec_rejects_unsupported_geometry():
+    for change in (dict(length_mm=16.), dict(inner_diameter_mm=0.), dict(pitch_mm=0.)):
+        with TestCase().assertRaises(ValueError):
+            VtkPedicleScrewSource.from_spec(replace(_SPEC, **change))
+    for options in (dict(subdivision=2), dict(subdivision=True), dict(subdivision=3.5),
+                    dict(guide_height=0.), dict(guide_height=math.nan)):
+        with TestCase().assertRaises(ValueError):
+            VtkPedicleScrewSource.from_spec(_SPEC, **options)
+
+
+def test_update_rejects_invalid_values_and_preserves_mesh():
+    source = VtkPedicleScrewSource()
+    mesh = source.RequestData()
+    for key, bad in (("Length", 16.), ("Length", True), ("TopR", 1.), ("BottomR", 0.),
+                     ("BottomR", 4.), ("V", 0.), ("D", -1.), ("GuideHeight", 0.),
+                     ("Ascending", math.inf), ("Subdivision", 2), ("Subdivision", 3.5),
+                     ("PedicleRotateX", math.nan), ("D", "2"), ("V", 1j)):
+        before = getattr(source, key)
+        with TestCase().assertRaises(ValueError):
+            source.update(key, bad)
+        assert getattr(source, key) == before and source.mesh is mesh

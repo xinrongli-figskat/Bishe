@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-from math import cos, pi, sin
+from math import cos, isfinite, pi, sin
+from numbers import Real
 
 import numpy as np
+
+from .screw_geometry import ScrewSpec
 
 SINGLE_PRECISION = 0  # enum in vtk
 # Triangle indices for adjacent thread and shaft sections.
@@ -48,11 +51,58 @@ class VtkPedicleScrewSource:
     def __del__(self):
         self.PedicleFileName = None
 
+    @staticmethod
+    def _number(param, value):
+        if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value):
+            raise ValueError(f"{param} must be a finite real number")
+        if param == "Subdivision":
+            if value < 3 or int(value) != value:
+                raise ValueError("Subdivision must be an integer >= 3")
+            return int(value)
+        if param in ("V", "D", "GuideHeight", "BottomR") and value <= 0:
+            raise ValueError(f"{param} must be positive")
+        if param == "Length" and value <= 16:
+            raise ValueError("Length must exceed 16 mm")
+        if param in ("Chamfering", "Ascending") and value < 0:
+            raise ValueError(f"{param} must be non-negative")
+        return value
+
+    @classmethod
+    def from_spec(cls, spec: ScrewSpec, *, subdivision: int = 40,
+                  guide_height: float = 150.0) -> "VtkPedicleScrewSource":
+        """Configure a zero-transform source. RequestData builds the mesh on demand."""
+        spec.validate()
+        source = cls(legacy_defaults=False)
+        source.Subdivision = cls._number("Subdivision", subdivision)
+        source.GuideHeight = cls._number("GuideHeight", guide_height)
+        source.Length = cls._number("Length", spec.length_mm)
+        source.TopR = spec.outer_diameter_mm / 2.0
+        source.BottomR = cls._number("BottomR", spec.inner_diameter_mm / 2.0)
+        source.V = spec.pitch_mm / source.Subdivision
+        source.Chamfering = min(0.3, source.BottomR * 0.4)
+        source.Ascending = min(0.3, spec.pitch_mm * 0.2)
+        return source
+
     def update(self, param, value):
         if not isinstance(param, str) or param not in self._UPDATE_PARAMS:
             raise ValueError(f"Unknown screw parameter: {param!r}")
+        if param == "PedicleFileName":
+            if value is not None and not isinstance(value, str):
+                raise ValueError("PedicleFileName must be a string or None")
+        else:
+            value = self._number(param, value)
+        previous, mesh = getattr(self, param), self.mesh
         setattr(self, param, value)
-        self.mesh = self.RequestData()
+        try:
+            if not self.TopR > self.BottomR > self.Chamfering >= 0:
+                raise ValueError("expected TopR > BottomR > Chamfering >= 0")
+            if self.Length - 16 < self.V:
+                raise ValueError("thread advance exceeds threaded length")
+            self.mesh = self.RequestData()
+        except Exception:
+            setattr(self, param, previous)
+            self.mesh = mesh
+            raise
 
     def RequestData(self):
         import pyvista as pv
