@@ -5,6 +5,7 @@ from .legacy_adapters import (
     ExistingPoseRegistrationAdapter,
     PassthroughMaskProvider,
     PedicleAnatomyLandmarkProvider,
+    TrajectoryOptimizerGenerator,
 )
 
 __all__ = [
@@ -13,6 +14,7 @@ __all__ = [
     "TrajectoryGenerator",
     "RegistrationAdapter",
     "PedicleAnatomyLandmarkProvider",
+    "TrajectoryOptimizerGenerator",
     "ExistingPoseRegistrationAdapter",
     "PassthroughMaskProvider",
 ]

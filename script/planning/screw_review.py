@@ -21,6 +21,7 @@ from .feature_pipeline import prepare_anatomy, valid_plan, volume_fingerprint
 from .image_io import read_mha
 from .params import parameter_fingerprint
 from .plan import Plan
+from .providers import ExistingPoseRegistrationAdapter
 from .region_export import export_region_labels
 
 
@@ -123,12 +124,10 @@ def registration_record(data, row, ct_hash, postop_hash):
                     direction="postop_LPS_mm_to_preop_LPS_mm")
     if any(data.get(k) != v for k, v in expected.items()):
         raise InputError("registration_binding_mismatch")
-    m = np.asarray(data.get("matrix"))
-    if (m.shape != (4,4) or m.dtype.kind not in "iuf" or not np.isfinite(m).all()
-            or not np.allclose(m[3], [0,0,0,1], atol=1e-6, rtol=0)
-            or not np.allclose(m[:3,:3].T @ m[:3,:3], np.eye(3), atol=1e-5, rtol=0)
-            or not np.isclose(np.linalg.det(m[:3,:3]), 1., atol=1e-5, rtol=0)):
-        raise InputError("registration_not_proper_rigid")
+    try:
+        ExistingPoseRegistrationAdapter.validated_matrix(data.get("matrix"))
+    except ValueError as exc:
+        raise InputError("registration_not_proper_rigid") from exc
     return data
 
 
