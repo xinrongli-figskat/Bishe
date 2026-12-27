@@ -77,7 +77,7 @@ class PlanningMainWindowV2(QMainWindow):
         layout = QVBoxLayout(root)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        header, row = _bar("header", 64)
+        header, row = _bar("header", 54)
         brand = label("SpinePlan", "brand")
         logo = icon("layer-group", ACCENT)
         if logo:
@@ -98,13 +98,13 @@ class PlanningMainWindowV2(QMainWindow):
         row.addWidget(self.export_button)
         layout.addWidget(header)
 
-        tools, row = _bar("toolbar", 56)
+        tools, row = _bar("toolbar", 48)
         self.demo_button = button("演示病例", "cubes")
         self.undo_button = button("撤销", "undo", tip="Ctrl+Z")
         self.redo_button = button("重做", "redo", tip="Ctrl+Y")
         self.window_controls = WindowControls()
         self.orthogonal = button("正交切面", "th-large")
-        self.oblique = button("单钉斜切", "crosshairs")
+        self.oblique = button("单钉斜切", "crosshairs", tip="定位轴位 + 沿钉纵切面和横切面")
         self.orthogonal.setCheckable(True)
         self.oblique.setCheckable(True)
         for widget in (self.demo_button, _separator(), self.undo_button, self.redo_button,
@@ -118,13 +118,15 @@ class PlanningMainWindowV2(QMainWindow):
         layout.addWidget(tools)
 
         container = QHBoxLayout()
-        container.setContentsMargins(12, 12, 12, 10)
+        container.setContentsMargins(10, 8, 10, 8)
         layout.addLayout(container, 1)
-        split = QSplitter(Qt.Horizontal)
-        split.setHandleWidth(12)
+        self.splitter = split = QSplitter(Qt.Horizontal)
+        split.setHandleWidth(10)
+        split.setStyleSheet("QSplitter::handle:hover {background:#2d716f;}")
         split.setChildrenCollapsible(False)
         container.addWidget(split)
         canvas = QWidget()
+        canvas.setMinimumWidth(560)
         grid = QGridLayout(canvas)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(8)
@@ -137,7 +139,8 @@ class PlanningMainWindowV2(QMainWindow):
         split.addWidget(canvas)
         self.panels = PlanningPanels()
         split.addWidget(self.panels)
-        split.setSizes([985, 650])
+        split.setSizes([900, 640])
+        split.handle(1).setToolTip("拖动调整四视图和规划面板宽度")
         self.safety_table = self.panels.safety_table
         self.pre_post_table = self.panels.metric_table
 
@@ -154,7 +157,7 @@ class PlanningMainWindowV2(QMainWindow):
             status.addWidget(widget)
         status.addWidget(self.message, 1)
         status.addPermanentWidget(self.task_label)
-        status.setFixedHeight(37)
+        status.setFixedHeight(33)
 
     def _connect(self):
         panels = self.panels
@@ -202,9 +205,10 @@ class PlanningMainWindowV2(QMainWindow):
         screw = plan.screws[row]
         self.orthogonal.setChecked(False)
         self.oblique.setChecked(True)
-        self.focus_label.setText(f"{screw.level} · {screw.side}")
+        slot = f"{screw.level} {screw.side}"
+        self.focus_label.setText(f"{slot} · 定位轴位 + 纵切 / 横切")
         self.safety_table.selectRow(row)
-        self.mpr.focus(screw.plan)
+        self.mpr.focus(screw.plan, slot=slot)
 
     def _controls(self):
         s, p = self.session, self.panels
@@ -221,12 +225,12 @@ class PlanningMainWindowV2(QMainWindow):
         p.run.setEnabled(idle and bool(self._pools))
         p.cancel.setEnabled(not idle)
 
-    def _refresh(self):
+    def _refresh(self, *, new_case=False):
         s = self.session
         self.workflow.set_step(s.current_step)
         self.panels.update_tables(s)
         self.show_orthogonal()
-        self.viewport.display(s.bone_mask, s.construct)
+        self.viewport.display(s.bone_mask, s.construct, new_case=new_case)
         self.case_label.setText("病例   " + s.case_id)
         report = s.objective_report
         state, color = "待评估", MUTED
@@ -235,13 +239,27 @@ class PlanningMainWindowV2(QMainWindow):
             color = SAFETY_COLORS["green" if report.feasible else "red"]
         self.feasibility_label.setText(state)
         self.feasibility_label.setStyleSheet(f"color:{color};font-weight:bold;")
-        self.cost_label.setText("总代价   " + (f"{report.total_cost:.4f}" if report else "—"))
+        version = s.plan_version
+        description = ""
+        if version and version["weight_preset"]:
+            weights = self.panels.weights
+            index = weights.findData(version["weight_preset"])
+            if index >= 0:
+                weights.setCurrentIndex(index)
+                description = weights.currentText()
+            else:
+                description = "自定义"
+            if version["smooth_lambda"] is not None:
+                self.panels.smooth.setValue(version["smooth_lambda"])
+                description += f" · λ {version['smooth_lambda']:.2f}"
+            description += " · "
+        self.cost_label.setText(description + "总代价 " + (f"{report.total_cost:.4f}" if report else "—"))
         self._controls()
 
     def undo(self):
         if not self.busy and self.session.undo():
             self._refresh()
-            self.message.setText("已撤销上一次构造更新")
+            self.message.setText("已撤销，恢复上一版" if self.session.construct else "已撤销，暂无方案")
 
     def redo(self):
         if not self.busy and self.session.redo():
@@ -284,21 +302,27 @@ class PlanningMainWindowV2(QMainWindow):
     def _accept_case(self, data):
         self.session = PlanningSession(data["case_id"], volume=data["volume"],
                                        bone_mask=data["bone_mask"], anatomy=data.get("anatomy"),
-                                       pre_post_rows=data.get("pre_post_rows"))
+                                       pre_post_rows=data.get("pre_post_rows"),
+                                       metadata=data.get("metadata"))
         self.session.set_window(*self.mpr.window)
         self._pools = data.get("candidates_by_slot", {})
-        self._levels = data.get("levels", ())
+        self._levels = tuple(data.get("levels") or dict.fromkeys(level for level, _ in self._pools))
         self.last_search = None
+        kind = "合成体模" if self.session.metadata.get("synthetic") else "本地 CT"
+        levels = " / ".join(self._levels)
+        tag = " · ".join(filter(None, (kind, self.session.case_id, levels)))
+        self.case_tag.setToolTip(tag)
+        self.case_tag.setText(self.case_tag.fontMetrics().elidedText(tag, Qt.ElideMiddle, 244))
         if self._pools:
-            self.case_tag.setText("合成体模  ·  L3–L5")
             count = sum(len(pool) for pool in self._pools.values())
-            self.panels.case_hint.setText(
-                f"L3–L5    /    双侧 {len(self._pools)} 个槽位    /    {count} 个候选    /    合成体模")
+            sides = {side for _, side in self._pools}
+            laterality = "双侧" if len(sides) == 2 else ("左侧" if "L" in sides else "右侧")
+            hint = f"{laterality} {len(self._pools)} 个槽位 · {count} 个候选"
         else:
-            self.case_tag.setText("本地 CT")
-            self.panels.case_hint.setText("本地影像浏览模式 · 未提供分节候选池，可查看切片与已有掩膜。")
+            hint = "浏览模式 · 未提供分节候选池"
+        self.panels.case_hint.setText(f"{tag} · {hint}")
         self.set_step("anatomy_and_landmarks")
-        self._refresh()
+        self._refresh(new_case=True)
         self.message.setText("影像已载入")
 
     def run_planning(self):
@@ -307,7 +331,7 @@ class PlanningMainWindowV2(QMainWindow):
         self.set_step("construct_planning")
         # Stage the result in a private session. Only the GUI thread commits
         # to the visible session and its undo history after successful completion.
-        staged = PlanningSession(self.session.case_id)
+        staged = PlanningSession(self.session.case_id, metadata=self.session.metadata)
         options = dict(candidates_by_slot=self._pools, levels=self._levels,
                        weights=WEIGHT_PRESETS[self.panels.weights.currentData()],
                        smooth_lambda=self.panels.smooth.value())

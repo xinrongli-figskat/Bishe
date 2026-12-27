@@ -28,10 +28,12 @@ class PlanningSession:
 
     def __init__(self, case_id: str, *, volume: Optional[Volume] = None,
                  bone_mask: Any = None, anatomy: Any = None,
-                 pre_post_rows: Optional[List[PrePostMetricRow]] = None):
+                 pre_post_rows: Optional[List[PrePostMetricRow]] = None,
+                 metadata: Optional[Dict[str, Any]] = None):
         if not isinstance(case_id, str) or not case_id.strip():
             raise ValueError("case_id must be a non-empty string")
         self.case_id = case_id
+        self.metadata = deepcopy(metadata or {})
         self.current_step = WORKFLOW_STEPS[0]
         self.volume = volume
         self.bone_mask = bone_mask
@@ -61,6 +63,16 @@ class PlanningSession:
 
     def _snapshot(self) -> _Snapshot:
         return deepcopy((self.construct, self.objective_report))
+
+    @property
+    def plan_version(self) -> Optional[Dict[str, Any]]:
+        """Read the committed settings and cost from the same history snapshot."""
+        if self.construct is None:
+            return None
+        meta = self.construct.metadata
+        return dict(weight_preset=meta.get("weight_preset"),
+                    smooth_lambda=meta.get("smooth_lambda"),
+                    total_cost=self.objective_report.total_cost if self.objective_report else None)
 
     def update_construct(
         self,

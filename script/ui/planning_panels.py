@@ -32,23 +32,35 @@ def _row(*widgets):
     return layout
 
 
-def _table(headers, height=39):
+def _table(headers, height=30, *, tips=()):
     table = QTableWidget(0, len(headers))
     table.setHorizontalHeaderLabels(headers)
+    for col, tip in enumerate(tips):
+        table.horizontalHeaderItem(col).setToolTip(tip)
+    table.setWordWrap(height > 40)
     table.setEditTriggers(QAbstractItemView.NoEditTriggers)
     table.setSelectionBehavior(QAbstractItemView.SelectRows)
     table.setSelectionMode(QAbstractItemView.SingleSelection)
     table.setAlternatingRowColors(True)
     table.setShowGrid(False)
     table.verticalHeader().hide()
+    table.verticalHeader().setMinimumSectionSize(24)
     table.verticalHeader().setDefaultSectionSize(height)
     header = table.horizontalHeader()
     header.setObjectName("columns")
-    header.setMinimumSectionSize(36)
+    header.setMinimumSectionSize(28)
     header.setSectionResizeMode(QHeaderView.Stretch)
-    header.setFixedHeight(43)
+    header.setFixedHeight(32)
     table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
     return table
+
+
+def _fixed_columns(table, widths):
+    """Reserve short identifiers. Let the remaining columns share all spare width."""
+    header = table.horizontalHeader()
+    for col, width in widths.items():
+        header.setSectionResizeMode(col, QHeaderView.Fixed)
+        header.resizeSection(col, width)
 
 
 def _fill(table, rows):
@@ -58,7 +70,8 @@ def _fill(table, rows):
         for j, value in enumerate(row):
             item = QTableWidgetItem(str(value))
             item.setTextAlignment(Qt.AlignCenter)
-            item.setToolTip(str(value))
+            tip = table.horizontalHeaderItem(j).toolTip()
+            item.setToolTip(f"{tip}  {value}" if tip else str(value))
             table.setItem(i, j, item)
 
 
@@ -95,7 +108,14 @@ class PlanningPanels(QFrame):
     def __init__(self):
         super().__init__()
         self.setObjectName("side")
-        self.setMinimumWidth(415)
+        self.setMinimumWidth(478)
+        self.setStyleSheet("""
+            QFrame#side QPushButton, QFrame#side QComboBox, QFrame#side QDoubleSpinBox {
+                min-height:26px; padding-top:0; padding-bottom:0;
+            }
+            QFrame#side QTabBar::tab { min-height:34px; }
+            QFrame#side QTableWidget { font-size:12px; }
+        """)
         root = QVBoxLayout(self)
         root.setContentsMargins(1, 2, 1, 4)
         self.tabs = QTabWidget()
@@ -114,8 +134,8 @@ class PlanningPanels(QFrame):
         page = QWidget()
         area.setWidget(page)
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(17, 15, 17, 13)
-        layout.setSpacing(12)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
         self.tabs.addTab(area, name)
         return layout
 
@@ -129,9 +149,9 @@ class PlanningPanels(QFrame):
         block = QFrame()
         block.setObjectName("block")
         form = QGridLayout(block)
-        form.setContentsMargins(14, 12, 14, 12)
-        form.setHorizontalSpacing(12)
-        form.setVerticalSpacing(9)
+        form.setContentsMargins(8, 6, 8, 6)
+        form.setHorizontalSpacing(8)
+        form.setVerticalSpacing(5)
         self.weights = QComboBox()
         names = {"balanced": "均衡", "safety_first": "安全优先",
                  "biomechanics_first": "力学优先", "rod_alignment_first": "顺棒优先"}
@@ -148,29 +168,30 @@ class PlanningPanels(QFrame):
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.progress.setTextVisible(False)
-        for j, (caption, field) in enumerate((("权重预设", self.weights), ("平滑系数  λ", self.smooth))):
-            form.addWidget(label(caption), 0, j)
-            form.addWidget(field, 1, j)
-        form.addWidget(self.run, 2, 0)
-        form.addWidget(self.cancel, 2, 1)
-        form.addWidget(self.progress, 3, 0, 1, 2)
-        form.setColumnStretch(0, 3)
-        form.setColumnStretch(1, 2)
+        form.addWidget(label("权重预设"), 0, 0)
+        form.addWidget(self.weights, 0, 1)
+        form.addWidget(label("平滑系数 λ"), 0, 2)
+        form.addWidget(self.smooth, 0, 3)
+        form.addWidget(self.run, 1, 0, 1, 3)
+        form.addWidget(self.cancel, 1, 3)
+        form.addWidget(self.progress, 2, 0, 1, 4)
+        form.setColumnStretch(1, 3)
+        form.setColumnStretch(3, 2)
         layout.addWidget(block)
         self.undo = button("撤销", "undo", role="link")
         self.redo = button("重做", "redo", role="link")
         layout.addLayout(_row(label("逐钉安全明细", "heading"), None, self.undo, self.redo))
         self.counts = {key: badge("", color) for key, color in SAFETY_COLORS.items()}
         layout.addLayout(_row(*self.counts.values()))
-        self.safety_table = _table(["节段", "侧别", "规格\nmm", "GR", "灯态", "穿出\nmm",
-                                    "尖余量\nmm", "斜角\n°", "填充率\n%", "拔出力\nN"], 39)
+        self.safety_table = _table(
+            ["节段", "侧别", "规格", "GR", "状态", "穿出", "间隙", "尖余量", "斜角°", "填充%", "拔出力"],
+            tips=["脊柱节段", "L 左侧 / R 右侧", "外径 × 长度 (mm)", "Gertzbein–Robbins 分级",
+                  "安全反馈", "最大穿出量 (mm)", "最小剩余间隙 (mm)，取骨壁、椎管与钉尖最小余量",
+                  "钉尖余量 (mm)", "入点斜角 (°)",
+                  "椎弓根填充率 (%)", "估算拔出力 (N)"])
         self.safety_table.setCursor(Qt.PointingHandCursor)
-        self.safety_table.setMinimumHeight(298)
-        header = self.safety_table.horizontalHeader()
-        header.setMinimumSectionSize(47)
-        for col, width in ((0, 44), (1, 40), (2, 78), (3, 39), (4, 60), (6, 62), (9, 64)):
-            header.setSectionResizeMode(col, QHeaderView.Fixed)
-            header.resizeSection(col, width)
+        self.safety_table.setMinimumHeight(218)
+        _fixed_columns(self.safety_table, {0: 34, 1: 34, 2: 56, 3: 28, 4: 46, 10: 50})
         layout.addWidget(self.safety_table)
         self.safety_note = label("选择任一螺钉，查看纵切与横切面。", "subtle")
         self.safety_note.setWordWrap(True)
@@ -195,9 +216,11 @@ class PlanningPanels(QFrame):
 
     def _rods(self, layout):
         layout.addWidget(label("连接棒参数", "heading"))
-        self.rod_table = _table(["侧别", "覆盖节段", "棒径 mm", "材料", "最大弯角 °", "最大偏距 mm"], 48)
-        self.rod_table.setFixedHeight(155)
-        self.rod_table.horizontalHeader().setMinimumSectionSize(92)
+        self.rod_table = _table(
+            ["侧别", "覆盖节段", "棒径", "材料", "最大弯角°", "最大偏距"],
+            tips=["L 左侧 / R 右侧", "覆盖节段", "棒径 (mm)", "材料", "最大弯角 (°)", "最大钉尾偏距 (mm)"])
+        self.rod_table.setFixedHeight(100)
+        _fixed_columns(self.rod_table, {0: 38, 2: 56, 3: 72})
         layout.addWidget(self.rod_table)
         layout.addWidget(label("截骨契约", "heading"))
         self.osteotomy = label("暂无截骨方案")
@@ -219,10 +242,13 @@ class PlanningPanels(QFrame):
         for s in screws:
             f, p = s.safety, s.plan
             fill = f.pedicle_fill_ratio if f else None
+            if fill is None:
+                fill = s.scores.get("fill_ratio")
             force = s.scores.get("pullout_force_n", s.scores.get("estimated_pullout_force_n"))
-            records.append([s.level, s.side, f"{p.outer_diameter:g} × {p.length:g}",
-                            f.gr_grade if f else "—", "●  " + SAFETY_NAMES[f.status] if f else "—",
-                            _num(f.max_breach_mm, 2) if f else "—", _num(f.tip_margin_mm) if f else "—",
+            records.append([s.level, s.side, f"{p.outer_diameter:g}×{p.length:g}",
+                            f.gr_grade if f else "—", "● " + SAFETY_NAMES[f.status] if f else "—",
+                            _num(f.max_breach_mm, 2) if f else "—", _num(s.scores.get("min_clearance_mm"), 2),
+                            _num(f.tip_margin_mm) if f else "—",
                             _num(f.entry_obliquity_deg) if f else "—",
                             _num(fill*100) if fill is not None else "—", _num(force)])
         _fill(self.safety_table, records)
@@ -236,8 +262,10 @@ class PlanningPanels(QFrame):
         for key, widget in self.counts.items():
             count = sum(1 for s in screws if s.safety and s.safety.status == key)
             widget.setText(f"●   {SAFETY_NAMES[key]}     {count}")
-        self.safety_note.setText("单击螺钉行查看斜切面。拔出力为合成泡沫模型参考值。" if screws
-                                 else "完成规划后，单击螺钉行查看纵切与横切面。")
+        force_note = "泡沫模型参考值" if session.metadata.get("synthetic") else "模型估算值"
+        self.safety_note.setText(
+            f"单击行查看沿钉切面。长度单位 mm，拔出力为{force_note} (N)。" if screws
+            else "完成规划后，单击螺钉行查看纵切与横切面。")
         names = ("冠状 Cobb", "SVA", "PT", "PI", "SS", "LL", "PI−LL")
         _fill(self.metric_table, [
             [name, r.unit, _num(r.pre), _num(r.post), _num(r.delta), r.reference_note]

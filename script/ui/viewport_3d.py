@@ -7,12 +7,12 @@ from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import (
     QColor, QFont, QOffscreenSurface, QOpenGLContext, QPainter, QPen, QSurfaceFormat,
 )
-from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QApplication, QFrame, QHBoxLayout, QVBoxLayout, QWidget
 
 from implant_lib import VtkPedicleScrewSource
 from planning.coords import Volume
 from planning.trajectory import axial_frame
-from .theme import MUTED, SAFETY_COLORS
+from .theme import MUTED, SAFETY_COLORS, button, label
 
 
 def _can_render():
@@ -95,9 +95,6 @@ class _Projection(QWidget):
         p.setBrush(QColor("#0d1825"))
         p.setPen(QColor("#2a3e50"))
         p.drawRoundedRect(QRectF(.5, .5, w-1, h-1), 8, 8)
-        p.setFont(QFont("Microsoft YaHei UI", 10, QFont.Bold))
-        p.setPen(QColor("#deebf7"))
-        p.drawText(15, 25, "构造投影  LPS")
         p.setPen(QColor(MUTED))
         p.setFont(QFont("Microsoft YaHei UI", 9))
         p.drawText(QRectF(0, 6, w-14, 25), Qt.AlignVCenter | Qt.AlignRight, self.reason)
@@ -157,6 +154,27 @@ class Viewport3D(QWidget):
         self._mask = self._surface = None
         self.layout3d = QVBoxLayout(self)
         self.layout3d.setContentsMargins(0, 0, 0, 0)
+        self.layout3d.setSpacing(0)
+        # A separate Qt title strip stays visible above the native VTK window at any DPI.
+        bar = QFrame()
+        bar.setFixedHeight(36)
+        bar.setStyleSheet("QFrame {background:#070d15; border:none;}")
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(14, 2, 8, 0)
+        row.setSpacing(8)
+        marker = QFrame()
+        marker.setFixedSize(4, 13)
+        marker.setStyleSheet("background:#45d4c5; border-radius:2px;")
+        row.addWidget(marker)
+        self.title = label("3D / LPS", "")
+        self.title.setStyleSheet("color:#dae8f6; font-weight:bold; font-size:13px;")
+        row.addWidget(self.title)
+        row.addStretch()
+        self.reset_button = button("重置视角", "sync-alt", role="link", tip="恢复默认 3D 方向和缩放")
+        self.reset_button.setStyleSheet("min-height:22px; padding:0 4px; font-size:12px;")
+        self.reset_button.clicked.connect(self.reset_view)
+        row.addWidget(self.reset_button)
+        self.layout3d.addWidget(bar)
         try:
             if _can_render():
                 from pyvistaqt import QtInteractor
@@ -172,6 +190,8 @@ class Viewport3D(QWidget):
 
     def _fallback(self, reason):
         self._close_plotter()
+        self.title.setText("构造投影 / LPS")
+        self.reset_button.hide()
         self.placeholder = _Projection(reason)
         self.layout3d.addWidget(self.placeholder)
 
@@ -180,36 +200,44 @@ class Viewport3D(QWidget):
             self.plotter.close()
             self.plotter = None
 
-    def display(self, mask, construct):
+    def display(self, mask, construct, *, new_case=False):
         if self.plotter is not None:
             try:
-                self._render(mask, construct)
+                self._render(mask, construct, new_case=new_case)
                 return
             except Exception as exc:
                 self._fallback("3D 不可用 · " + type(exc).__name__)
         self.placeholder.plan = construct
         self.placeholder.update()
 
-    def _render(self, mask, construct):
+    def reset_view(self):
+        if self.plotter is not None:
+            # Look from the anterior oblique side so the rods sit behind the shafts.
+            self.plotter.view_vector((.78, -1., .64), viewup=(0., 0., 1.))
+
+    def _render(self, mask, construct, *, new_case=False):
         plot = self.plotter
+        initialize = new_case or mask is not self._mask
+        self.title.setText("3D / LPS" if mask is not None else "3D / 无掩膜")
         plot.clear()
-        if mask is not self._mask:
+        if initialize:
             self._surface = bone_surface(mask) if mask is not None else None
             self._mask = mask
         if self._surface is not None:
             plot.add_mesh(self._surface, color="#d3dae6", opacity=.35,
-                          smooth_shading=True, show_scalar_bar=False, render=False)
+                          smooth_shading=True, show_scalar_bar=False, render=False, reset_camera=False)
         if construct is not None:
             for screw in construct.screws:
                 if screw.spec is not None:
-                    plot.add_mesh(screw_mesh(screw), color=_color(screw), render=False)
+                    plot.add_mesh(screw_mesh(screw), color=_color(screw), render=False, reset_camera=False)
             for rod in construct.rods:
-                plot.add_mesh(rod_mesh(rod), color="#92c3fc", smooth_shading=True, render=False)
-        plot.add_text("3D  /  LPS" if mask is not None else "3D  /  No mask",
-                      position="upper_left", font_size=10, color="white")
-        plot.view_vector((.55, 1., .3), viewup=(0., 0., 1.))
-        plot.reset_camera()
-        plot.render()
+                plot.add_mesh(rod_mesh(rod), color="#92c3fc", smooth_shading=True,
+                              render=False, reset_camera=False)
+        if initialize:
+            self.reset_view()
+        else:
+            plot.reset_camera_clipping_range()
+            plot.render()
 
     def shutdown(self):
         self._close_plotter()

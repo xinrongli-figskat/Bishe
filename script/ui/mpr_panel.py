@@ -128,10 +128,11 @@ class SliceView(QWidget):
             p.drawPixmap(QRectF(cx-rw/2, cy-rh/2, rw, rh), self._pixmap,
                          QRectF(self._pixmap.rect()))
             # Crosshair leaves the center sample visible.
-            p.setPen(QPen(QColor(64, 213, 205, 150), 1))
-            for x0, y0, x1, y1 in ((34, cy, cx-7, cy), (cx+7, cy, w-34, cy),
-                                   (cx, 43, cx, cy-7), (cx, cy+7, cx, h-43)):
-                p.drawLine(QPointF(x0, y0), QPointF(x1, y1))
+            for color, width in ((QColor(3, 15, 25, 190), 3.2), (QColor("#5af8ed"), 1.15)):
+                p.setPen(QPen(color, width))
+                for x0, y0, x1, y1 in ((34, cy, cx-7, cy), (cx+7, cy, w-34, cy),
+                                       (cx, 43, cx, cy-7), (cx, cy+7, cx, h-43)):
+                    p.drawLine(QPointF(x0, y0), QPointF(x1, y1))
             if self._screw is not None:
                 plan = self._screw
                 scale = self._scale/im.spacing_mm
@@ -149,12 +150,13 @@ class SliceView(QWidget):
             p.setFont(QFont("Segoe UI", 9, QFont.Bold))
             p.setPen(QColor(ACCENT))
             for direction, x, y in ((-im.u_axis_lps, 18, cy), (im.u_axis_lps, w-18, cy),
-                                    (-im.v_axis_lps, cx, 22), (im.v_axis_lps, cx, h-20)):
+                                    (-im.v_axis_lps, cx, 37), (im.v_axis_lps, cx, h-20)):
                 p.drawText(QRectF(x-10, y-10, 20, 20), Qt.AlignCenter, _orientation(direction))
             p.setFont(QFont("Segoe UI", 9))
             p.setPen(QColor(MUTED))
-            p.drawText(QRectF(12, 6, w-26, 24), Qt.AlignRight | Qt.AlignVCenter,
-                       f"WL {im.window_level:g}   WW {im.window_width:g}")
+            window = f"WL {im.window_level:g}   WW {im.window_width:g}"
+            if w >= 170 + p.fontMetrics().horizontalAdvance(window):
+                p.drawText(QRectF(12, 6, w-26, 24), Qt.AlignRight | Qt.AlignVCenter, window)
             label_mm = 10 if self._scale / im.spacing_mm * 20 > w/4 else 20
             end = 15 + label_mm * self._scale / im.spacing_mm
             p.drawLine(QPointF(15, h-18), QPointF(end, h-18))
@@ -218,9 +220,10 @@ class MprPanel:
         self.center = g.index_to_world(index)[0]
         self.refresh()
 
-    def focus(self, plan=None):
+    def focus(self, plan=None, *, slot=""):
         self.plan = plan
         if plan is not None:
+            self.slot = slot or f"{plan.level} {plan.side}"
             self.center = (plan.entry + plan.tip) / 2.
         self.refresh()
 
@@ -231,11 +234,12 @@ class MprPanel:
         step = max(self.size/480, min(self.volume.geom.spacing)*.75)
         orth = extract_orthogonal_slices(self.volume, self.center, size_mm=self.size,
                                          spacing_mm=step, **opts)
-        self.views[0].set_image(_TITLES[0], orth["axial"], self.axial_zoom)
         if self.plan is None:
+            self.views[0].set_image(_TITLES[0], orth["axial"], self.axial_zoom)
             for i, name in enumerate(("coronal", "sagittal"), 1):
                 self.views[i].set_image(_TITLES[i], orth[name])
         else:
             screw = extract_screw_oblique_slices(self.volume, self.plan, **opts)
-            self.views[1].set_image("纵切  In-Plane", screw["in_plane"], screw=self.plan)
-            self.views[2].set_image("横切  Cross-Section", screw["cross_section"], 2.3, self.plan)
+            self.views[0].set_image(f"定位轴位 · {self.slot}", orth["axial"], self.axial_zoom)
+            self.views[1].set_image(f"沿钉纵切面 · {self.slot}", screw["in_plane"], screw=self.plan)
+            self.views[2].set_image(f"沿钉横切面 · {self.slot}", screw["cross_section"], 2.3, self.plan)

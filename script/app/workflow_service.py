@@ -113,6 +113,7 @@ def build_demo_l3_l5_case(*, token=None, report_progress=None) -> Dict[str, Any]
     post = SpinopelvicMetrics(ss_deg=35., pt_deg=15., pi_deg=50., ll_deg=47.,
                               pi_ll_deg=3., sva_mm=20., coronal_cobb_deg=8.)
     case = dict(case_id=_DEMO_ID, levels=_LEVELS, poses=poses, anatomy=anatomy,
+                metadata=dict(synthetic=True, report_note=_DEMO_NOTE),
                 volume=_stack_levels(ct, heights, -100),
                 bone_mask=_stack_levels(mask, heights, 0).to_sitk(),
                 candidates_by_slot=pools, pre_post_rows=compare_pre_post_spinopelvic(pre, post))
@@ -129,8 +130,16 @@ def run_construct_planning(session: PlanningSession, *, candidates_by_slot, leve
     result = optimize_construct(session.case_id, levels, candidates_by_slot,
                                 weights=weights, smooth_lambda=smooth_lambda)
     _checkpoint(token, report_progress, 0.95, "校验最优构造")
-    if session.case_id == _DEMO_ID:
-        result.best_plan.metadata.update(synthetic=True, report_note=_DEMO_NOTE)
+    preset = next((key for key, values in WEIGHT_PRESETS.items()
+                   if values == (weights or _DEFAULT_WEIGHTS)), "custom")
+    meta = result.best_plan.metadata
+    meta.update(weight_preset=preset, smooth_lambda=float(smooth_lambda))
+    if session.metadata.get("synthetic", session.case_id == _DEMO_ID):
+        meta["synthetic"] = True
+        if session.case_id == _DEMO_ID:
+            meta["report_note"] = _DEMO_NOTE
+    if "report_note" in session.metadata:
+        meta["report_note"] = session.metadata["report_note"]
     result.best_plan.validate()
     _checkpoint(token, report_progress, 1., "规划完成")
     session.update_construct(result.best_plan, report=result.best_report)

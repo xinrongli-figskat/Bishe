@@ -21,6 +21,15 @@ class PedicleAnatomyLandmarkProvider:
         return localize_pedicles(bone_mask, ct, **opts)
 
 
+class ExistingPedicleAnalyzerAdapter:
+    """Prepare the CT, both LPS sides and shared distance fields in one pass."""
+
+    def analyze(self, volume, bone_mask, **opts):
+        from ..feature_pipeline import prepare_anatomy
+
+        return prepare_anatomy(volume, bone_mask, **opts)
+
+
 class ExistingPoseRegistrationAdapter:
     """Use a supplied moving_LPS_mm_to_fixed_LPS_mm pose without fitting a new one."""
 
