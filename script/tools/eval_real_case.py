@@ -81,7 +81,7 @@ def _side_pool(anatomy, generator, level, side, params):
 
 
 def evaluate_case(ct, mask, out_dir, *, level="L4", case_id="ANON_CASE",
-                  smooth_lambda=0., weights="balanced"):
+                  smooth_lambda=0., weights="balanced", tight_roi=False):
     """Evaluate a paired scalar CT and single-vertebra mask without recording file paths.
 
     A missing side never receives a substitute screw. Feasibility applies only to
@@ -92,10 +92,14 @@ def evaluate_case(ct, mask, out_dir, *, level="L4", case_id="ANON_CASE",
     if not math.isfinite(smooth_lambda) or smooth_lambda < 0 or weights not in WEIGHT_PRESETS:
         raise ValueError("Invalid smoothing coefficient or weight preset")
     volume, bone = load_volume_and_mask(ct, mask)
+    original_size = volume.geom.size.copy()
     params = load_params()
-    anatomy = ExistingPedicleAnalyzerAdapter().analyze(volume, bone, params=params)
+    anatomy = ExistingPedicleAnalyzerAdapter().analyze(volume, bone, params=params, tight_roi=tight_roi)
+    volume, bone = anatomy.volume, anatomy.bone_mask
+    pad = (volume.geom.size - original_size) // 2
     session = PlanningSession(case_id, volume=volume, bone_mask=bone, anatomy=anatomy,
-                              metadata={"synthetic": False, "report_note": _NOTE})
+                              metadata={"synthetic": False, "report_note": _NOTE,
+                                        "padding_xyz": pad.tolist()})
     session.set_step("anatomy_and_landmarks")
     generator = TrajectoryOptimizerGenerator()
     sides, pools = {}, {}
@@ -109,6 +113,7 @@ def evaluate_case(ct, mask, out_dir, *, level="L4", case_id="ANON_CASE",
     root.mkdir(parents=True, exist_ok=True)
     summary = dict(schema_version="single_level_eval_v1", case_id=case_id, level=level,
                    geometry=anatomy.geometry, aligned=True, params_fingerprint=anatomy.params_fingerprint,
+                   tight_roi=tight_roi, padding_xyz=pad.tolist(), original_size_xyz=original_size.tolist(),
                    pedicle_status=anatomy.pedicles.status.split(":")[0], flags=anatomy.flags,
                    sides=sides, planned_sides=[], status="no_candidates", feasible=False,
                    weights=weights, smooth_lambda=smooth_lambda, search_grid=asdict(_GRID),
@@ -146,6 +151,8 @@ def main(argv=None):
     parser.add_argument("--case-id", default="ANON_CASE", help="仅使用匿名代号")
     parser.add_argument("--smooth-lambda", type=float, default=0.)
     parser.add_argument("--weights", choices=tuple(WEIGHT_PRESETS), default="balanced")
+    parser.add_argument("--tight-roi", action="store_true",
+                        help="Pad known complete bounding-box crops only. Do not use for physical cuts.")
     args = parser.parse_args(argv)
     try:
         summary = evaluate_case(**vars(args))

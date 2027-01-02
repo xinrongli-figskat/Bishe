@@ -74,6 +74,7 @@ class PedicleSide:
     junction_profile: Optional[np.ndarray] = None  # (n, 2): s (mm), area (mm^2)
     last_angle_change_deg: Optional[float] = None  # last completed axis update
     exit_reason: str = "not_run"
+    oblique_support: bool = False
 
     def to_dict(self) -> dict:
         out = {}
@@ -456,6 +457,72 @@ def _march(vol: Volume, p0, d, t_max, step=0.25, n_out=2):
     return last_in
 
 
+def _oblique_support_axis(bone, center, frame, spacing):
+    """Look for a complete short waist around the AP seed, without enlarging the plane."""
+    from .initial_support import select_support
+
+    # Search from AP towards the body, not out towards the posterior arch.
+    # A 10-degree probe shifts by about one mm over the 5 mm fitting span.
+    target = frame.body_center - center
+    lateral = target @ frame.lr
+    if target @ frame.ap <= 0:
+        return None
+    arc = math.degrees(math.atan2(abs(lateral), target @ frame.ap))
+    half = math.ceil(1.0 / spacing)*spacing  # at least 2 mm of bilateral support
+    best, best_area = None, math.inf
+    for yaw in np.arange(0., arc + 1e-9, 10.):
+        for pitch in (0., 10., -10., 20., -20.):
+            axis = (frame.ap + np.sign(lateral)*math.tan(math.radians(yaw))*frame.lr
+                    + math.tan(math.radians(pitch))*frame.si)
+            axis /= np.linalg.norm(axis)
+            axes = orthonormal_frame(axis, frame.lr)
+            slab = resample_to_frame(bone, center, axes, (30., 2*half, 30.), spacing)
+            s, areas, centers, comps = _sweep(slab, 1., 0., 0., False, 15.)
+            if any(c is None or _touches_edge(c) or not c[c.shape[0]//2, c.shape[1]//2]
+                   for c in comps):
+                continue
+            indices, _ = select_support(s, areas, centers, len(s)//2, axis, True)
+            if len(indices) == len(s) and areas.mean() < best_area:
+                best, best_area = axis, areas.mean()
+    return best
+
+
+def _core_center(frame, j, component, phi):
+    """Weight each pixel by local inscribed disc area to suppress thin attached lobes."""
+    rr, cc = np.nonzero(component)
+    points = frame.local_to_world(np.column_stack((cc, np.full_like(rr, j), rr)))
+    weights = np.maximum(0., -phi.query(points))**2
+    if not np.isfinite(weights).all() or weights.sum() <= 0:
+        return np.full(3, np.nan)
+    return np.average(points, axis=0, weights=weights)
+
+
+def _posterior_arch_seed(frame, center, direction, sign):
+    """A posterior, inboard component running outward is not the body bridge."""
+    delta = center - frame.canal_center
+    edge = frame.canal_u_edges[1 if sign > 0 else 0]
+    return (delta @ frame.ap < 0 and sign * (delta @ frame.lr - edge) <= 0
+            and sign * (direction @ frame.lr) > 0)
+
+
+def _axis_reaches_body(frame, center, direction, sign, forward_mm):
+    """Require a same-side bridge with continuous bone past the anterior canal."""
+    delta = center - frame.canal_center
+    advance = direction @ frame.ap
+    target = frame.body_center - center
+    depth = target @ frame.ap
+    if not (np.isfinite(forward_mm) and forward_mm > 0 and advance > 0 and depth > 0
+            and sign * (delta @ frame.lr) > 0
+            and delta @ frame.ap + forward_mm * advance > frame.canal_s_range[1]):
+        return False
+    # The canal edge is a percentile, not a precise anatomical border.
+    # At the body's AP depth the projected axis must be closer to the body
+    # centroid than the isthmus is. This also catches oblique arch tangents
+    # whose final centre has drifted just outside the canal envelope.
+    miss = target - direction * (depth / advance)
+    return not _posterior_arch_seed(frame, center, direction, sign) and miss @ miss < target @ target
+
+
 def localize_pedicles(mask_img, ct_img=None, spacing: float = 0.5,
                       min_canal_area_mm2: float = 30.0, cortical_hu: float = 800.0,
                       tip_margin_mm: float = 2.0, max_iter: int = 25,
@@ -463,10 +530,10 @@ def localize_pedicles(mask_img, ct_img=None, spacing: float = 0.5,
                       junction_reach_mm: float = 30.0,
                       width_smooth_sigma_vox: float = WIDTH_SMOOTH_SIGMA_VOX,
                       width_bias_vox: float = WIDTH_BIAS_VOX,
-                      trace=None, *, diagnostic_initial=None, initial_support="original",
+                      trace=None, *, diagnostic_initial=None, initial_support="adaptive",
                       refinement_half_window_mm=5.0) -> PedicleResult:
     """Locate both pedicles of a single vertebra.  See module docstring."""
-    if initial_support not in ("original", "area", "continuous"):
+    if initial_support not in ("original", "area", "continuous", "adaptive"):
         raise ValueError("invalid initial_support")
     if not np.isfinite(refinement_half_window_mm) or refinement_half_window_mm <= 0:
         raise ValueError("invalid refinement_half_window_mm")
@@ -527,19 +594,44 @@ def localize_pedicles(mask_img, ct_img=None, spacing: float = 0.5,
                 side.exit_reason = reason
                 side.area_profile = np.stack([s, areas], 1)
                 continue
-            if initial_support == "original":
+            mode = initial_support
+            d = None
+            if mode == "adaptive":
+                # A posterior arch minimum can be smaller than the pedicle.
+                # Re-search anteriorly only when the provisional axis also
+                # travels outwards from inside the lateral canal envelope.
                 d = _axis_from_centroids(s, cents, j, 5.0, fr.ap)
+                if d is not None and _posterior_arch_seed(fr, cents[j], d, sign):
+                    d = None
+                    j, reason = _isthmus_index(s, areas, (0., s_win[1]), prefer_offset_mm=None)
+                    if j is None:
+                        side.status = "anatomical_plausibility_failed"
+                        side.exit_reason = "posterior_arch_without_anterior_minimum"
+                        continue
+                # Moving over two grid steps per AP step (>60 degrees) can
+                # indicate a branch merging into the section. Fit only the
+                # contiguous waist in this case, keeping the old fit otherwise.
+                support = cents[abs(s - s[j]) <= 5.0]
+                jumps = np.linalg.norm(np.diff(support, axis=0), axis=1)
+                mode = "continuous" if (not np.isfinite(jumps).all() or
+                                        np.any(jumps > 2 * spacing)) else "original"
+            if mode == "original":
+                if d is None:
+                    d = _axis_from_centroids(s, cents, j, 5.0, fr.ap)
             else:
                 from .initial_support import select_support
-                indices, support = select_support(s, areas, cents, j, fr.ap, initial_support == "continuous")
+                indices, support = select_support(s, areas, cents, j, fr.ap, mode == "continuous")
                 if getattr(trace, "record_support", False):
                     trace(dict(side=side_lps, iteration=0, reason="initial_support", **support))
                 d = _fit_axis(cents[indices], fr.ap) if indices else None
             p = cents[j].copy()
             _trace(trace, side, 0, f1, s, areas, initial_comps, j, p, fr.ap, "initial")
+            if d is None and initial_support == "adaptive" and mode == "continuous":
+                d = _oblique_support_axis(ct_bin, p, fr, spacing)
+                side.oblique_support = d is not None
             if d is None:
                 side.status = "axis_fit_failed"
-                side.exit_reason = "initial_axis_fit_failed" if initial_support == "original" else "insufficient_initial_support"
+                side.exit_reason = "initial_axis_fit_failed" if mode == "original" else "insufficient_initial_support"
                 continue
             if getattr(trace, "record_refit", False):
                 trace(dict(side=side_lps, iteration=0, reason="automatic_initial_before_refinement",
@@ -560,8 +652,29 @@ def localize_pedicles(mask_img, ct_img=None, spacing: float = 0.5,
             axes = orthonormal_frame(d, fr.lr)
             f2 = resample_to_frame(ct_bin, p, axes, (30.0, 24.0, 30.0), spacing)
             s2, a2, c2, comps = _sweep(f2, 1.0, 0.0, 0.0, False, 15.0)
+            # Only replace an unusable initial orientation, before any update.
+            # No restart after a failed iteration or an exhausted axis budget.
+            if (it == 1 and seed is None and initial_support == "adaptive" and not side.oblique_support
+                    and not any(comps[k] is not None and not _touches_edge(comps[k])
+                                for k in np.flatnonzero(abs(s2) <= 8.0))):
+                alternate = _oblique_support_axis(ct_bin, p, fr, spacing)
+                if alternate is not None:
+                    d = alternate
+                    side.oblique_support = True
+                    axes = orthonormal_frame(d, fr.lr)
+                    f2 = resample_to_frame(ct_bin, p, axes, (30.0, 24.0, 30.0), spacing)
+                    s2, a2, c2, comps = _sweep(f2, 1.0, 0.0, 0.0, False, 15.0)
             # Treat areas within one sampled pixel as tied during refinement.
             j2, reason = _isthmus_index(s2, a2, (-8.0, 8.0), area_atol_mm2=f2.spacing**2)
+            if side.oblique_support and j2 is not None:
+                # Weight only the centre fit. Keep full contours for minimum
+                # selection, clipping, widths and all safety checks.
+                for k in np.flatnonzero(abs(s2-s2[j2]) <= refinement_half_window_mm):
+                    if comps[k] is not None and not _touches_edge(comps[k]):
+                        c2[k] = _core_center(f2, k, comps[k], phi_bone)
+                if not np.isfinite(c2[j2]).all():
+                    status, side.exit_reason = "axis_fit_failed", "empty_section_core"
+                    break
             _trace(trace, side, it, f2, s2, a2, comps, j2,
                    p if j2 is None else c2[j2], d, reason or "candidate")
             if j2 is None:
@@ -622,6 +735,13 @@ def localize_pedicles(mask_img, ct_img=None, spacing: float = 0.5,
         if status != "ok":
             continue
 
+        # A small angular residual also occurs on posterior elements. Test
+        # physical bone continuity before publishing any width or entry point.
+        t_fwd = _march(bone_vol, p, d, 80.0)
+        if not _axis_reaches_body(fr, p, d, sign, t_fwd):
+            side.status = side.exit_reason = "anatomical_plausibility_failed"
+            continue
+
         # Phase 1: one more sweep along the final axis over a longer range, so
         # that the pedicle/body junction can be read from the area curve.
         axes = orthonormal_frame(d, fr.lr)
@@ -672,7 +792,6 @@ def localize_pedicles(mask_img, ct_img=None, spacing: float = 0.5,
 
         # Step 8: rule-based standard entry and maximum length.
         t_back = _march(bone_vol, p, -d, 60.0)
-        t_fwd = _march(bone_vol, p, d, 80.0)
         side.entry_std = p - t_back * d
         side.length_max = float(t_back + t_fwd - tip_margin_mm)
 
@@ -696,6 +815,58 @@ class SafetyRegions:
     posterior_limit: float
     facets: dict
     step: float
+    unilateral_side: Optional[str] = None
+
+
+def _unilateral_boundary(bone, pedicles, body):
+    """Use one measured junction for that side only. Never infer the other side or F4."""
+    from .body import same_image_geometry
+
+    sides = list(pedicles.sides.values())
+    valid = [s for s in sides if s.status == "ok"]
+    if (len(valid) != 1 or len(getattr(body, "junction_points", {})) != 1
+            or getattr(body, "mask", None) is None or body.plane_origin is not None):
+        return None
+    side = valid[0]
+    name = side.side_lps
+    if (name not in ("left", "right") or sum(s.side_lps == name for s in sides) != 1
+            or getattr(body, "junction_status", {}).get(name) != "ok" or name not in body.junction_points
+            or side.junction_profile is None or side.exit_reason != "angle_converged"
+            or not same_image_geometry(bone, body.mask)
+            or "bone_mask_resampled" in body.flags):
+        return None
+    frame = pedicles.frame
+    basis = np.column_stack((frame.lr, frame.ap, frame.si))
+    if (basis.shape != (3, 3) or not np.isfinite(basis).all()
+            or not np.allclose(basis.T @ basis, np.eye(3), rtol=0, atol=1e-6)):
+        return None
+    p = np.asarray(side.isthmus_center, dtype=float)
+    d = np.asarray(side.axis, dtype=float)
+    point = np.asarray(body.junction_points[name], dtype=float)
+    if (any(x.shape != (3,) or not np.isfinite(x).all() for x in (p, d, point))
+            or not np.isclose(np.linalg.norm(d), 1., rtol=0, atol=1e-6)):
+        return None
+    # The AP normal is shared. A single reliable junction fixes its plane
+    # offset without mirroring a failed pedicle or fabricating a second point.
+    offset = float((point-p) @ d)
+    boundary = float((point-frame.canal_center) @ frame.ap)
+    if (offset <= 0 or np.linalg.norm(point - (p + offset*d)) > 1e-6
+            or not 0 < boundary < (frame.body_center-frame.canal_center) @ frame.ap):
+        return None
+    sign = 1 if (frame.lr[0] > 0) == (name == "left") else -1
+    vol = Volume.from_sitk(bone)
+    forward = _march(vol, p, d, 80.)
+    if not _axis_reaches_body(frame, p, d, sign, forward):
+        return None
+    # Verify the entire bridge plus one minimum grid spacing beyond the
+    # junction on the CT-aligned mask, including both endpoints.
+    if forward <= offset:
+        return None
+    pitch = min(bone.GetSpacing())
+    distances = np.linspace(0, offset + pitch, int(np.ceil((offset + pitch)/(pitch/2))) + 1)
+    if not np.all(vol.sample_nearest(p + distances[:, None]*d, fill=0) > 0):
+        return None
+    return name, boundary
 
 
 def safety_regions(bone, pedicles, body):
@@ -705,6 +876,12 @@ def safety_regions(bone, pedicles, body):
         return None
     if "bone_touches_image_boundary" in body.flags or "empty_body_region" in body.flags:
         return None
+    unilateral = boundary = None
+    if "body_junction_unavailable" in body.flags:
+        fallback = _unilateral_boundary(bone, pedicles, body)
+        if fallback is None:
+            return None
+        unilateral, boundary = fallback
     axes = np.column_stack((frame.lr, frame.ap, frame.si))
     center = frame.canal_center
     world = _mask_world_points(Volume.from_sitk(bone))
@@ -718,14 +895,12 @@ def safety_regions(bone, pedicles, body):
     # Use the junction plane, not the eroded F4 ROI surface.
     if body.plane_origin is not None:
         boundary = (body.plane_origin - center) @ frame.ap
-    elif getattr(body, "mask", None) is not None:
+    elif boundary is None and getattr(body, "mask", None) is not None:
         roi = _mask_world_points(Volume.from_sitk(body.mask))
         if not len(roi):
             return None
         boundary = ((roi - center) @ frame.ap).min()
-    else:
-        return None
-    if not np.isfinite(boundary):
+    if boundary is None or not np.isfinite(boundary):
         return None
     limit = (boundary - grid.coord(1)[0]) / step
     lower = mask.argmax(axis=0) - 0.5
@@ -748,4 +923,6 @@ def safety_regions(bone, pedicles, body):
         k, j, i = np.nonzero(mask[np.ix_(kk, jj, ii)])
         if len(i):
             facets[side.side_lps] = grid.local_to_world(np.column_stack((ii[i], jj[j], kk[k])))
-    return SafetyRegions(grid.geom, lower, upper, limit, facets, step)
+    if unilateral is not None and unilateral not in facets:
+        return None
+    return SafetyRegions(grid.geom, lower, upper, limit, facets, step, unilateral)

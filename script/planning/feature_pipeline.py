@@ -1,4 +1,6 @@
 """Per-vertebra preparation and shared extraction entry for planning and export."""
+from __future__ import annotations
+
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -11,6 +13,7 @@ from .params import load_params, parameter_fingerprint
 from .calibration import LinearCalibration
 from .anatomy.body import _aligned_binary, body_region_from_pedicles
 from .anatomy.pedicle import localize_pedicles, safety_regions
+from .anatomy.padding import pad_volume_and_mask_if_touching_boundary
 from .anatomy.distance_fields import DistanceField
 from .anatomy.safety import check_safety, screw_surface_points
 from .landmarks import junction_offset, find_t_pb
@@ -52,12 +55,15 @@ class Anatomy:
     regions: object = None
 
 
-def prepare_anatomy(volume, bone_mask, side=None, params=None, body_roi=None, trace=None, *, diagnostic_initial=None):
+def prepare_anatomy(volume, bone_mask, side=None, params=None, body_roi=None, trace=None, *,
+                    diagnostic_initial=None, tight_roi=False):
     """Prepare once per immutable CT/mask/parameter set; no global cache.
 
     Keep Volume, geometry, masks and Anatomy unchanged during candidate reuse.
     For changed images or masks call this again. 'side' optionally fixes L/R;
     otherwise each Plan selects its side using the localizer's LPS labels.
+    Set tight_roi only for a known complete crop. Use the returned anatomy's
+    volume and mask for downstream sampling as their grid may grow.
     """
     p = load_params() if params is None else params
     fingerprint = parameter_fingerprint(p)
@@ -74,10 +80,19 @@ def prepare_anatomy(volume, bone_mask, side=None, params=None, body_roi=None, tr
     if ped.status != "ok":
         F._flag(flags, "pedicle_localization_" + ped.status.split(":")[0])
     for located in ped.sides.values():
+        if located.oblique_support:
+            F._flag(flags, "pedicle_%s_oblique_support" % located.side_lps)
         if located.status != "ok":
             F._flag(flags, "pedicle_%s_%s_%s" % (
                 located.side_lps, located.status, located.exit_reason))
-    # Use original CT-aligned bone for features, not the localizer's working grid.
+    # Keep localisation on the acquired grid. Shifting the origin before
+    # nearest-neighbour resampling can change rounding at half-voxel ties.
+    # Only downstream fields and safety regions need exterior background.
+    if tight_roi:
+        source = bone
+        volume, bone = pad_volume_and_mask_if_touching_boundary(volume, source)
+        if bone is not source:
+            F._flag(flags, "tight_roi_padded")
     ped = replace(ped, bone_mask=bone)
     region = body_region_from_pedicles(volume, ped, p, body_roi)
     body_values = F.body_feature(volume, region, p, flags)
@@ -88,11 +103,19 @@ def prepare_anatomy(volume, bone_mask, side=None, params=None, body_roi=None, tr
         phi_canal = DistanceField.from_mask(ped.canal_mask)
     if phi_canal is None:
         F._flag(flags, "canal_unavailable")
+    if "bone_mask_resampled" in flags and "body_junction_unavailable" in region.flags:
+        regions = None  # A one-point plane requires an originally aligned mask.
+    else:
+        regions = safety_regions(bone, ped, region)
+    if regions is not None and regions.unilateral_side:
+        F._flag(flags, "safety_unilateral_junction_" + regions.unilateral_side)
+    elif regions is None and "body_junction_unavailable" in region.flags and ped.status == "partial":
+        F._flag(flags, "safety_unilateral_junction_unavailable")
     from .coords import Volume
     return Anatomy(volume, geometry_record(volume), fingerprint, volume_fingerprint(volume),
                    bone, volume_fingerprint(Volume.from_sitk(bone)), phi_bone, phi_canal,
                    ped, region, body_values, flags, side,
-                   regions=safety_regions(bone, ped, region))
+                   regions=regions)
 
 
 def validate_context(volume, anatomy, params):
